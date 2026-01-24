@@ -18,12 +18,26 @@ const fs = require('fs');
 
 const CONFIG = {
   port: process.env.WEBHOOK_PORT || 3009,
-  secret: process.env.WEBHOOK_SECRET || '',
-  repoPath: '/root/wa_contact_extractor',
-  targetBranch: 'main',
-  logFile: '/root/wa_contact_extractor/webhook-deploy.log',
-  serviceName: 'wa-contact-extractor'
+  secret: process.env.WEBHOOK_SECRET,
+  repoPath: process.env.REPO_PATH || '/root/wa_contact_extractor',
+  targetBranch: process.env.TARGET_BRANCH || 'main',
+  logFile: process.env.LOG_FILE || '/root/wa_contact_extractor/webhook-deploy.log',
+  serviceName: process.env.SERVICE_NAME || 'wa-contact-extractor'
 };
+
+// Validar que WEBHOOK_SECRET está configurado (obrigatório em produção)
+if (!CONFIG.secret) {
+  console.error('═══════════════════════════════════════════════════════');
+  console.error('ERRO FATAL: WEBHOOK_SECRET não configurado!');
+  console.error('');
+  console.error('Configure a variável de ambiente WEBHOOK_SECRET antes de iniciar.');
+  console.error('Exemplo: export WEBHOOK_SECRET="seu_secret_aqui"');
+  console.error('');
+  console.error('Para gerar um secret seguro, use:');
+  console.error('  node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"');
+  console.error('═══════════════════════════════════════════════════════');
+  process.exit(1);
+}
 
 // ============================================
 // FUNÇÕES AUXILIARES
@@ -45,29 +59,35 @@ function log(message, level = 'INFO') {
 }
 
 function verifySignature(payload, signature) {
-  if (!CONFIG.secret) {
-    log('AVISO: WEBHOOK_SECRET não configurado - validação desabilitada', 'WARN');
-    return true;
-  }
-
   if (!signature) {
-    log('Signature não fornecida no header', 'ERROR');
+    log('Signature não fornecida no header X-Hub-Signature-256', 'ERROR');
     return false;
   }
 
-  const hmac = crypto.createHmac('sha256', CONFIG.secret);
-  const digest = 'sha256=' + hmac.update(payload).digest('hex');
+  try {
+    const hmac = crypto.createHmac('sha256', CONFIG.secret);
+    const digest = 'sha256=' + hmac.update(payload).digest('hex');
 
-  const isValid = crypto.timingSafeEqual(
-    Buffer.from(signature),
-    Buffer.from(digest)
-  );
+    // Verificar tamanhos iguais para evitar timing attacks
+    if (signature.length !== digest.length) {
+      log('Signature com tamanho inválido', 'ERROR');
+      return false;
+    }
 
-  if (!isValid) {
-    log('Signature inválida', 'ERROR');
+    const isValid = crypto.timingSafeEqual(
+      Buffer.from(signature),
+      Buffer.from(digest)
+    );
+
+    if (!isValid) {
+      log('Signature inválida - possível tentativa de acesso não autorizado', 'ERROR');
+    }
+
+    return isValid;
+  } catch (error) {
+    log(`Erro ao verificar signature: ${error.message}`, 'ERROR');
+    return false;
   }
-
-  return isValid;
 }
 
 function executeCommand(command, description) {
@@ -233,7 +253,8 @@ server.listen(CONFIG.port, '127.0.0.1', () => {
   log(`Servidor rodando em http://127.0.0.1:${CONFIG.port}`);
   log(`Repositório: ${CONFIG.repoPath}`);
   log(`Branch alvo: ${CONFIG.targetBranch}`);
-  log(`Secret configurado: ${CONFIG.secret ? 'Sim' : 'Não (INSEGURO!)'}`);
+  log(`Secret configurado: Sim (${CONFIG.secret.substring(0, 4)}...)`);
+  log(`Serviço: ${CONFIG.serviceName}`);
   log(`Log file: ${CONFIG.logFile}`);
   log(`================================================`);
 });

@@ -1,8 +1,32 @@
 // Conectar ao Socket.io
 // Detecta automaticamente o path baseado na URL atual
-const basePath = window.location.pathname.replace(/\/$/, '');
+function getSocketPath() {
+  const pathname = window.location.pathname;
+
+  // Se estiver na raiz ou vazio, usar path padrão
+  if (pathname === '/' || pathname === '' || pathname === '/index.html') {
+    return '/socket.io';
+  }
+
+  // Remover trailing slash e arquivo html se houver
+  let basePath = pathname
+    .replace(/\/index\.html$/, '')
+    .replace(/\/+$/, '');
+
+  // Se basePath ficou vazio, usar padrão
+  if (!basePath) {
+    return '/socket.io';
+  }
+
+  return basePath + '/socket.io';
+}
+
 const socket = io({
-  path: basePath + '/socket.io'
+  path: getSocketPath(),
+  reconnection: true,
+  reconnectionAttempts: 5,
+  reconnectionDelay: 1000,
+  timeout: 20000
 });
 
 // Elementos do DOM
@@ -144,12 +168,21 @@ function displayContacts(contacts) {
 
   contacts.forEach(contact => {
     const row = document.createElement('tr');
+
+    // Valores seguros com fallback para evitar undefined
+    const name = contact.name || contact.pushname || 'Sem nome';
+    const number = contact.number || 'N/A';
+    const type = contact.type || 'Desconhecido';
+    const typeClass = type.toLowerCase().replace(/\s+/g, '-');
+    const isGroup = contact.isGroup === true ? 'Sim' : 'Não';
+    const isBusiness = contact.isBusiness === true ? 'Sim' : 'Não';
+
     row.innerHTML = `
-      <td>${escapeHtml(contact.name)}</td>
-      <td>${escapeHtml(contact.number)}</td>
-      <td><span class="type-badge type-${contact.type.toLowerCase().replace(' ', '-')}">${escapeHtml(contact.type)}</span></td>
-      <td>${contact.isGroup ? 'Sim' : 'Não'}</td>
-      <td>${contact.isBusiness ? 'Sim' : 'Não'}</td>
+      <td>${escapeHtml(name)}</td>
+      <td>${escapeHtml(number)}</td>
+      <td><span class="type-badge type-${escapeHtml(typeClass)}">${escapeHtml(type)}</span></td>
+      <td>${isGroup}</td>
+      <td>${isBusiness}</td>
     `;
     contactsTbody.appendChild(row);
   });
@@ -261,7 +294,63 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-// ==================== Particle System ====================
+// ==================== Utility Functions ====================
+
+// Função debounce para evitar execuções excessivas
+function debounce(func, wait) {
+  let timeout;
+  return function executedFunction(...args) {
+    const later = () => {
+      clearTimeout(timeout);
+      func.apply(this, args);
+    };
+    clearTimeout(timeout);
+    timeout = setTimeout(later, wait);
+  };
+}
+
+// ==================== Spatial Hash para otimização O(n) ====================
+class SpatialHash {
+  constructor(cellSize) {
+    this.cellSize = cellSize;
+    this.grid = new Map();
+  }
+
+  getKey(x, y) {
+    return `${Math.floor(x / this.cellSize)},${Math.floor(y / this.cellSize)}`;
+  }
+
+  insert(particle) {
+    const key = this.getKey(particle.x, particle.y);
+    if (!this.grid.has(key)) {
+      this.grid.set(key, []);
+    }
+    this.grid.get(key).push(particle);
+  }
+
+  getNearby(particle) {
+    const nearby = [];
+    const cx = Math.floor(particle.x / this.cellSize);
+    const cy = Math.floor(particle.y / this.cellSize);
+
+    // Verificar células adjacentes (3x3)
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const key = `${cx + dx},${cy + dy}`;
+        if (this.grid.has(key)) {
+          nearby.push(...this.grid.get(key));
+        }
+      }
+    }
+    return nearby;
+  }
+
+  clear() {
+    this.grid.clear();
+  }
+}
+
+// ==================== Particle System (Otimizado) ====================
 class ParticleSystem {
   constructor() {
     this.canvas = document.getElementById('particle-canvas');
@@ -270,6 +359,8 @@ class ParticleSystem {
     this.particleCount = 80;
     this.connectionDistance = 150;
     this.mouse = { x: null, y: null, radius: 150 };
+    this.spatialHash = new SpatialHash(this.connectionDistance);
+    this.animationId = null;
 
     this.init();
     this.animate();
@@ -284,6 +375,24 @@ class ParticleSystem {
   resize() {
     this.canvas.width = window.innerWidth;
     this.canvas.height = window.innerHeight;
+  }
+
+  // Reposicionar partículas que estão fora da tela (melhor que recriar)
+  repositionParticles() {
+    this.particles.forEach(particle => {
+      if (particle.x > this.canvas.width) {
+        particle.x = this.canvas.width - 10;
+      }
+      if (particle.y > this.canvas.height) {
+        particle.y = this.canvas.height - 10;
+      }
+      if (particle.x < 0) {
+        particle.x = 10;
+      }
+      if (particle.y < 0) {
+        particle.y = 10;
+      }
+    });
   }
 
   createParticles() {
@@ -310,24 +419,48 @@ class ParticleSystem {
     this.ctx.shadowBlur = 0;
   }
 
+  // Versão otimizada usando spatial hash - O(n) em vez de O(n²)
   drawConnections() {
-    for (let i = 0; i < this.particles.length; i++) {
-      for (let j = i + 1; j < this.particles.length; j++) {
-        const dx = this.particles[i].x - this.particles[j].x;
-        const dy = this.particles[i].y - this.particles[j].y;
-        const distance = Math.sqrt(dx * dx + dy * dy);
+    // Atualizar spatial hash
+    this.spatialHash.clear();
+    this.particles.forEach(p => this.spatialHash.insert(p));
 
-        if (distance < this.connectionDistance) {
+    // Set para evitar desenhar conexões duplicadas
+    const drawnConnections = new Set();
+
+    this.particles.forEach(particle => {
+      const nearby = this.spatialHash.getNearby(particle);
+
+      nearby.forEach(other => {
+        if (particle === other) return;
+
+        // Criar chave única para a conexão
+        const key = particle.x < other.x
+          ? `${particle.x},${particle.y}-${other.x},${other.y}`
+          : `${other.x},${other.y}-${particle.x},${particle.y}`;
+
+        if (drawnConnections.has(key)) return;
+
+        const dx = particle.x - other.x;
+        const dy = particle.y - other.y;
+        const distanceSquared = dx * dx + dy * dy;
+        const maxDistSquared = this.connectionDistance * this.connectionDistance;
+
+        if (distanceSquared < maxDistSquared) {
+          const distance = Math.sqrt(distanceSquared);
           const opacity = (1 - distance / this.connectionDistance) * 0.3;
+
           this.ctx.beginPath();
-          this.ctx.moveTo(this.particles[i].x, this.particles[i].y);
-          this.ctx.lineTo(this.particles[j].x, this.particles[j].y);
+          this.ctx.moveTo(particle.x, particle.y);
+          this.ctx.lineTo(other.x, other.y);
           this.ctx.strokeStyle = `rgba(0, 255, 136, ${opacity})`;
           this.ctx.lineWidth = 0.5;
           this.ctx.stroke();
+
+          drawnConnections.add(key);
         }
-      }
-    }
+      });
+    });
   }
 
   updateParticles() {
@@ -339,18 +472,22 @@ class ParticleSystem {
       // Bounce off edges
       if (particle.x < 0 || particle.x > this.canvas.width) {
         particle.vx *= -1;
+        particle.x = Math.max(0, Math.min(this.canvas.width, particle.x));
       }
       if (particle.y < 0 || particle.y > this.canvas.height) {
         particle.vy *= -1;
+        particle.y = Math.max(0, Math.min(this.canvas.height, particle.y));
       }
 
       // Mouse interaction
       if (this.mouse.x !== null && this.mouse.y !== null) {
         const dx = this.mouse.x - particle.x;
         const dy = this.mouse.y - particle.y;
-        const distance = Math.sqrt(dx * dx + dy * dy);
+        const distanceSquared = dx * dx + dy * dy;
+        const radiusSquared = this.mouse.radius * this.mouse.radius;
 
-        if (distance < this.mouse.radius) {
+        if (distanceSquared < radiusSquared) {
+          const distance = Math.sqrt(distanceSquared);
           const force = (this.mouse.radius - distance) / this.mouse.radius;
           const angle = Math.atan2(dy, dx);
           particle.vx -= Math.cos(angle) * force * 0.05;
@@ -359,8 +496,9 @@ class ParticleSystem {
       }
 
       // Speed limit
-      const speed = Math.sqrt(particle.vx ** 2 + particle.vy ** 2);
-      if (speed > 2) {
+      const speedSquared = particle.vx * particle.vx + particle.vy * particle.vy;
+      if (speedSquared > 4) { // 2² = 4
+        const speed = Math.sqrt(speedSquared);
         particle.vx = (particle.vx / speed) * 2;
         particle.vy = (particle.vy / speed) * 2;
       }
@@ -374,14 +512,17 @@ class ParticleSystem {
     this.drawConnections();
     this.particles.forEach(particle => this.drawParticle(particle));
 
-    requestAnimationFrame(() => this.animate());
+    this.animationId = requestAnimationFrame(() => this.animate());
   }
 
   setupEventListeners() {
-    window.addEventListener('resize', () => {
+    // Debounce no resize para evitar recriações excessivas
+    const debouncedResize = debounce(() => {
       this.resize();
-      this.createParticles();
-    });
+      this.repositionParticles(); // Reposicionar em vez de recriar
+    }, 250);
+
+    window.addEventListener('resize', debouncedResize);
 
     window.addEventListener('mousemove', (e) => {
       this.mouse.x = e.clientX;
@@ -391,6 +532,20 @@ class ParticleSystem {
     window.addEventListener('mouseleave', () => {
       this.mouse.x = null;
       this.mouse.y = null;
+    });
+
+    // Pausar animação quando a aba não está visível (economia de recursos)
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (this.animationId) {
+          cancelAnimationFrame(this.animationId);
+          this.animationId = null;
+        }
+      } else {
+        if (!this.animationId) {
+          this.animate();
+        }
+      }
     });
   }
 }

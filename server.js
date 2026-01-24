@@ -13,13 +13,57 @@ const io = socketIO(server);
 
 const PORT = process.env.PORT || 3000;
 
-// Global error handlers para evitar crash
+// Diretório temporário para arquivos exportados (fora da pasta pública)
+const TEMP_DIR = path.join(__dirname, '.temp');
+if (!fs.existsSync(TEMP_DIR)) {
+  fs.mkdirSync(TEMP_DIR, { mode: 0o700 });
+}
+
+// Constantes para validação de número de telefone
+const PHONE_NUMBER = {
+  MIN_LENGTH: 10,
+  MAX_LENGTH: 15
+};
+
+// Função utilitária para validar número de telefone
+function isValidPhoneNumber(number) {
+  return number &&
+         number.length >= PHONE_NUMBER.MIN_LENGTH &&
+         number.length <= PHONE_NUMBER.MAX_LENGTH &&
+         /^\d+$/.test(number);
+}
+
+// Função utilitária para timeout em promises
+function withTimeout(promise, ms, errorMessage = 'Operação excedeu o tempo limite') {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(errorMessage)), ms)
+    )
+  ]);
+}
+
+// Global error handlers
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err.message);
+  console.error('FATAL - Uncaught Exception:', err);
+
+  // Tentar desconectar WhatsApp se possível
+  if (whatsappClient) {
+    try {
+      whatsappClient.destroy();
+    } catch (e) {
+      // Ignorar erro na destruição
+    }
+  }
+
+  // Encerrar processo com código de erro
+  process.exit(1);
 });
 
 process.on('unhandledRejection', (reason, promise) => {
-  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+  console.error('Unhandled Rejection at:', promise);
+  console.error('Reason:', reason);
+  // Logar mas não encerrar para permitir investigação
 });
 
 // Servir arquivos estáticos
@@ -29,36 +73,45 @@ app.use(express.json());
 let whatsappClient = null;
 let isConnected = false;
 let isInitializing = false;
+let initializationPromise = null;
 
 // Rota principal
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-// Rota para iniciar conexão
+// Rota para iniciar conexão (com proteção contra race condition)
 app.post('/api/connect', async (req, res) => {
-  // Se já está inicializando, retornar
-  if (isInitializing) {
+  // Se já está inicializando, aguardar a mesma promise
+  if (initializationPromise) {
     return res.json({ success: true, message: 'Já está iniciando conexão...' });
   }
 
-  // Se já existe um cliente
-  if (whatsappClient) {
-    // Se já está conectado, notificar o frontend
-    if (isConnected) {
-      io.emit('ready');
-      return res.json({ success: true, message: 'Já conectado' });
-    }
+  // Se já está conectado
+  if (whatsappClient && isConnected) {
+    io.emit('ready');
+    return res.json({ success: true, message: 'Já conectado' });
+  }
 
-    // Se existe mas não está conectado, destruir e reiniciar
+  // Se existe cliente mas não está conectado, destruir (sem logout)
+  if (whatsappClient) {
     try {
-      await safeDisconnect('Reiniciando conexão');
+      await safeDisconnect('Reiniciando conexão', false); // false = não fazer logout
     } catch (error) {
       console.log('Erro ao destruir cliente anterior:', error.message);
     }
   }
 
-  initializeClient();
+  // Criar promise de inicialização para evitar race condition
+  initializationPromise = new Promise((resolve) => {
+    initializeClient();
+    // Resolver após um tempo para liberar novas tentativas
+    setTimeout(() => {
+      initializationPromise = null;
+      resolve();
+    }, 5000);
+  });
+
   res.json({ success: true, message: 'Iniciando conexão...' });
 });
 
@@ -107,8 +160,8 @@ async function extractGroupMembers() {
             }
           }
 
-          // Filtrar apenas números válidos
-          if (number && number.length >= 10 && number.length <= 15) {
+          // Filtrar apenas números válidos usando função centralizada
+          if (isValidPhoneNumber(number)) {
             if (!groupMembersMap.has(number)) {
               // Usar dados já disponíveis do participante (sem chamadas extras)
               let contactName = participant.pushname || participant.name || number;
@@ -163,10 +216,8 @@ function processContacts(contacts, options = {
     .forEach(contact => {
       const number = contact.number || contact.id.user;
 
-      // Filtrar apenas números de telefone válidos
-      // Números de telefone reais: 10-13 dígitos
-      // IDs internos do WhatsApp: 14-15 dígitos
-      if (number && number.length >= 10 && number.length <= 13) {
+      // Filtrar apenas números de telefone válidos usando função centralizada
+      if (isValidPhoneNumber(number)) {
         const name = contact.name || contact.pushname || 'Sem nome';
 
         // Determinar o tipo do contato
@@ -223,8 +274,12 @@ app.get('/api/contacts', async (req, res) => {
       includeGroups: req.query.includeGroups === 'true'
     };
 
-    // Obter contatos
-    const contacts = await whatsappClient.getContacts();
+    // Obter contatos com timeout de 30 segundos
+    const contacts = await withTimeout(
+      whatsappClient.getContacts(),
+      30000,
+      'Timeout ao obter contatos do WhatsApp'
+    );
     let contactList = processContacts(contacts, options);
 
     // Se incluir membros de grupos, extrair e mesclar
@@ -269,8 +324,12 @@ app.post('/api/export', async (req, res) => {
       includeGroups: req.body.includeGroups === true
     };
 
-    // Obter contatos
-    const contacts = await whatsappClient.getContacts();
+    // Obter contatos com timeout de 30 segundos
+    const contacts = await withTimeout(
+      whatsappClient.getContacts(),
+      30000,
+      'Timeout ao obter contatos do WhatsApp'
+    );
     let processedContacts = processContacts(contacts, options);
 
     // Se incluir membros de grupos, extrair e mesclar
@@ -294,11 +353,11 @@ app.post('/api/export', async (req, res) => {
     }
 
     const contactList = processedContacts.map(contact => ({
-      Nome: contact.name,
-      Número: contact.number,
-      Tipo: contact.type,
-      'É Grupo': contact.isGroup ? 'Sim' : 'Não',
-      'É Negócio': contact.isBusiness ? 'Sim' : 'Não'
+      Nome: contact.name || 'Sem nome',
+      Número: contact.number || 'N/A',
+      Tipo: contact.type || 'Desconhecido',
+      'É Grupo': contact.isGroup === true ? 'Sim' : 'Não',
+      'É Negócio': contact.isBusiness === true ? 'Sim' : 'Não'
     }));
 
     // Criar planilha
@@ -306,9 +365,9 @@ app.post('/api/export', async (req, res) => {
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'Contatos');
 
-    // Salvar arquivo temporário
+    // Salvar arquivo em diretório temporário privado (não público)
     const filename = `contatos_whatsapp_${Date.now()}.xlsx`;
-    const filepath = path.join(__dirname, 'public', filename);
+    const filepath = path.join(TEMP_DIR, filename);
     XLSX.writeFile(workbook, filepath);
 
     res.json({ success: true, filename: filename, count: contactList.length });
@@ -318,7 +377,7 @@ app.post('/api/export', async (req, res) => {
 });
 
 // Função auxiliar para desconectar o cliente de forma segura
-async function safeDisconnect(reason = 'Desconexão manual') {
+async function safeDisconnect(reason = 'Desconexão manual', doLogout = true) {
   if (!whatsappClient && !isInitializing) {
     console.log('Nenhum cliente para desconectar');
     return false;
@@ -328,6 +387,7 @@ async function safeDisconnect(reason = 'Desconexão manual') {
   whatsappClient = null;
   isConnected = false;
   isInitializing = false;
+  initializationPromise = null;
 
   if (!client) {
     io.emit('disconnected', reason);
@@ -335,23 +395,62 @@ async function safeDisconnect(reason = 'Desconexão manual') {
   }
 
   try {
+    console.log(`[DISCONNECT] Iniciando desconexão: ${reason}`);
+
     // Aguardar um pouco para operações pendentes
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    await client.destroy();
-    console.log('WhatsApp desconectado com sucesso');
+    await new Promise(resolve => setTimeout(resolve, 500));
+
+    // FAZER LOGOUT REAL da sessão do WhatsApp (desconecta no celular)
+    if (doLogout && isConnected) {
+      console.log('[DISCONNECT] Fazendo logout da sessão do WhatsApp...');
+      try {
+        await withTimeout(
+          client.logout(),
+          10000,
+          'Timeout ao fazer logout'
+        );
+        console.log('[DISCONNECT] Logout realizado com sucesso');
+      } catch (logoutErr) {
+        console.error('[DISCONNECT] Erro ao fazer logout:', logoutErr.message);
+        // Continuar mesmo se logout falhar
+      }
+    }
+
+    // Destruir o cliente (fecha o Puppeteer)
+    console.log('[DISCONNECT] Destruindo cliente...');
+    await withTimeout(
+      client.destroy(),
+      5000,
+      'Timeout ao destruir cliente'
+    );
+
+    console.log('[DISCONNECT] WhatsApp desconectado com sucesso');
     io.emit('disconnected', reason);
     return true;
   } catch (err) {
-    console.error('Erro ao desconectar (ignorado):', err.message);
+    console.error('[DISCONNECT] Erro ao desconectar:', err.message);
     io.emit('disconnected', reason);
     return false;
   }
 }
 
-// Rota para download do arquivo
+// Rota para download do arquivo (com proteção contra path traversal)
 app.get('/api/download/:filename', (req, res) => {
-  const filename = req.params.filename;
-  const filepath = path.join(__dirname, 'public', filename);
+  // Sanitizar filename - remover qualquer path
+  const filename = path.basename(req.params.filename);
+
+  // Validar que é um arquivo xlsx gerado pela aplicação
+  if (!filename.match(/^contatos_whatsapp_\d+\.xlsx$/)) {
+    return res.status(400).json({ success: false, message: 'Nome de arquivo inválido' });
+  }
+
+  const filepath = path.join(TEMP_DIR, filename);
+
+  // Verificar que o caminho resolvido está dentro do TEMP_DIR
+  const resolvedPath = path.resolve(filepath);
+  if (!resolvedPath.startsWith(path.resolve(TEMP_DIR))) {
+    return res.status(403).json({ success: false, message: 'Acesso negado' });
+  }
 
   if (fs.existsSync(filepath)) {
     res.download(filepath, filename, async (err) => {
@@ -363,8 +462,15 @@ app.get('/api/download/:filename', (req, res) => {
       // Deletar arquivo após download
       try {
         fs.unlinkSync(filepath);
+        console.log('Arquivo temporário deletado com sucesso');
       } catch (unlinkErr) {
-        console.error('Erro ao deletar arquivo:', unlinkErr);
+        console.error('Erro ao deletar arquivo temporário:', unlinkErr);
+        // Agendar tentativa de deleção posterior
+        setTimeout(() => {
+          try {
+            if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
+          } catch (e) { /* ignorar */ }
+        }, 5000);
       }
 
       // Desconectar automaticamente após download
@@ -376,14 +482,28 @@ app.get('/api/download/:filename', (req, res) => {
   }
 });
 
-// Rota para desconectar
+// Rota para desconectar (com logout real)
 app.post('/api/disconnect', async (req, res) => {
   if (whatsappClient || isConnected) {
-    await safeDisconnect('Desconexão manual');
-    res.json({ success: true, message: 'Desconectado com sucesso' });
+    console.log('[API] Solicitação de desconexão manual recebida');
+    const success = await safeDisconnect('Desconexão manual', true); // true = fazer logout
+    if (success) {
+      res.json({ success: true, message: 'Desconectado e sessão encerrada com sucesso' });
+    } else {
+      res.json({ success: true, message: 'Desconectado (com avisos - verifique logs)' });
+    }
   } else {
     res.json({ success: false, message: 'Nenhum cliente conectado' });
   }
+});
+
+// Rota para verificar status da conexão
+app.get('/api/status', (req, res) => {
+  res.json({
+    connected: isConnected,
+    initializing: isInitializing,
+    hasClient: whatsappClient !== null
+  });
 });
 
 // Inicializar cliente WhatsApp
