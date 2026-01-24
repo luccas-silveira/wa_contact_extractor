@@ -13,12 +13,22 @@ const io = socketIO(server);
 
 const PORT = process.env.PORT || 3000;
 
+// Global error handlers para evitar crash
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err.message);
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+});
+
 // Servir arquivos estáticos
 app.use(express.static('public'));
 app.use(express.json());
 
 let whatsappClient = null;
 let isConnected = false;
+let isInitializing = false;
 
 // Rota principal
 app.get('/', (req, res) => {
@@ -27,6 +37,11 @@ app.get('/', (req, res) => {
 
 // Rota para iniciar conexão
 app.post('/api/connect', async (req, res) => {
+  // Se já está inicializando, retornar
+  if (isInitializing) {
+    return res.json({ success: true, message: 'Já está iniciando conexão...' });
+  }
+
   // Se já existe um cliente
   if (whatsappClient) {
     // Se já está conectado, notificar o frontend
@@ -37,76 +52,90 @@ app.post('/api/connect', async (req, res) => {
 
     // Se existe mas não está conectado, destruir e reiniciar
     try {
-      await whatsappClient.destroy();
+      await safeDisconnect('Reiniciando conexão');
     } catch (error) {
       console.log('Erro ao destruir cliente anterior:', error.message);
     }
-    whatsappClient = null;
-    isConnected = false;
   }
 
   initializeClient();
   res.json({ success: true, message: 'Iniciando conexão...' });
 });
 
-// Função auxiliar para extrair membros de grupos
+// Função auxiliar para extrair membros de grupos (otimizada para memória)
 async function extractGroupMembers() {
   try {
     const chats = await whatsappClient.getChats();
     const groups = chats.filter(chat => chat.isGroup);
 
+    // Liberar referência aos chats não-grupos
+    chats.length = 0;
+
+    console.log(`[extractGroupMembers] Encontrados ${groups.length} grupos`);
+
+    // Limitar a 50 grupos para evitar OOM
+    const maxGroups = 50;
+    const groupsToProcess = groups.slice(0, maxGroups);
+    if (groups.length > maxGroups) {
+      console.log(`[extractGroupMembers] Limitando a ${maxGroups} grupos (de ${groups.length})`);
+    }
+
     const groupMembersMap = new Map();
 
-    for (const group of groups) {
-      if (group.participants && group.participants.length > 0) {
-        for (const participant of group.participants) {
-          const number = participant.id.user || participant.id._serialized.split('@')[0];
+    for (let i = 0; i < groupsToProcess.length; i++) {
+      const group = groupsToProcess[i];
+      try {
+        // Usar apenas participantes já carregados (sem chamadas extras de API)
+        let participants = group.participants ||
+                          (group.groupMetadata && group.groupMetadata.participants) ||
+                          [];
+
+        if (!participants || participants.length === 0) {
+          continue;
+        }
+
+        console.log(`[extractGroupMembers] Grupo ${i+1}/${groupsToProcess.length} "${group.name}": ${participants.length} participantes`);
+
+        for (const participant of participants) {
+          // Extrair número de várias formas possíveis
+          let number = null;
+          if (participant.id) {
+            if (typeof participant.id === 'object') {
+              number = participant.id.user || participant.id._serialized?.split('@')[0];
+            } else if (typeof participant.id === 'string') {
+              number = participant.id.split('@')[0];
+            }
+          }
 
           // Filtrar apenas números válidos
-          if (number && number.length >= 10 && number.length <= 13) {
-            // Se já existe, adicionar ao array de grupos
-            if (groupMembersMap.has(number)) {
-              const existing = groupMembersMap.get(number);
-              existing.groups.push({
-                name: group.name,
-                isAdmin: participant.isAdmin || false
-              });
-            } else {
-              // Usar dados já disponíveis do participante (evita milhares de chamadas API)
-              // O pushname geralmente está disponível no objeto participant ou no contact
-              let contactName = number; // fallback para o número
-
-              // Tentar obter nome de várias fontes disponíveis
-              if (participant.contact) {
-                contactName = participant.contact.name ||
-                             participant.contact.pushname ||
-                             participant.contact.shortName ||
-                             number;
-              } else if (participant.pushname) {
-                contactName = participant.pushname;
-              }
+          if (number && number.length >= 10 && number.length <= 15) {
+            if (!groupMembersMap.has(number)) {
+              // Usar dados já disponíveis do participante (sem chamadas extras)
+              let contactName = participant.pushname || participant.name || number;
 
               groupMembersMap.set(number, {
                 name: contactName,
                 number: number,
                 type: 'Grupo',
-                groups: [{
-                  name: group.name,
-                  isAdmin: participant.isAdmin || false
-                }],
+                groups: [group.name],
                 isGroup: false,
                 isBusiness: false
               });
             }
           }
         }
+
+        // Limpar referência após processar
+        groupsToProcess[i] = null;
+      } catch (groupError) {
+        console.error(`[extractGroupMembers] Erro ao processar grupo:`, groupError.message);
       }
     }
 
-    console.log(`Membros de grupos extraídos: ${groupMembersMap.size} contatos únicos de ${groups.length} grupos`);
+    console.log(`[extractGroupMembers] Total: ${groupMembersMap.size} contatos únicos de ${groups.length} grupos`);
     return Array.from(groupMembersMap.values());
   } catch (error) {
-    console.error('Erro ao extrair membros de grupos:', error);
+    console.error('[extractGroupMembers] Erro geral:', error);
     return [];
   }
 }
@@ -288,18 +317,59 @@ app.post('/api/export', async (req, res) => {
   }
 });
 
+// Função auxiliar para desconectar o cliente de forma segura
+async function safeDisconnect(reason = 'Desconexão manual') {
+  if (!whatsappClient && !isInitializing) {
+    console.log('Nenhum cliente para desconectar');
+    return false;
+  }
+
+  const client = whatsappClient;
+  whatsappClient = null;
+  isConnected = false;
+  isInitializing = false;
+
+  if (!client) {
+    io.emit('disconnected', reason);
+    return true;
+  }
+
+  try {
+    // Aguardar um pouco para operações pendentes
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    await client.destroy();
+    console.log('WhatsApp desconectado com sucesso');
+    io.emit('disconnected', reason);
+    return true;
+  } catch (err) {
+    console.error('Erro ao desconectar (ignorado):', err.message);
+    io.emit('disconnected', reason);
+    return false;
+  }
+}
+
 // Rota para download do arquivo
 app.get('/api/download/:filename', (req, res) => {
   const filename = req.params.filename;
   const filepath = path.join(__dirname, 'public', filename);
 
   if (fs.existsSync(filepath)) {
-    res.download(filepath, filename, (err) => {
+    res.download(filepath, filename, async (err) => {
       if (err) {
         console.error('Erro ao fazer download:', err);
+        return;
       }
+
       // Deletar arquivo após download
-      fs.unlinkSync(filepath);
+      try {
+        fs.unlinkSync(filepath);
+      } catch (unlinkErr) {
+        console.error('Erro ao deletar arquivo:', unlinkErr);
+      }
+
+      // Desconectar automaticamente após download
+      console.log('Download concluído, iniciando desconexão automática...');
+      await safeDisconnect('Download concluído - desconexão automática');
     });
   } else {
     res.status(404).json({ success: false, message: 'Arquivo não encontrado' });
@@ -308,11 +378,8 @@ app.get('/api/download/:filename', (req, res) => {
 
 // Rota para desconectar
 app.post('/api/disconnect', async (req, res) => {
-  if (whatsappClient) {
-    await whatsappClient.destroy();
-    whatsappClient = null;
-    isConnected = false;
-    io.emit('disconnected');
+  if (whatsappClient || isConnected) {
+    await safeDisconnect('Desconexão manual');
     res.json({ success: true, message: 'Desconectado com sucesso' });
   } else {
     res.json({ success: false, message: 'Nenhum cliente conectado' });
@@ -321,16 +388,25 @@ app.post('/api/disconnect', async (req, res) => {
 
 // Inicializar cliente WhatsApp
 function initializeClient() {
+  if (isInitializing) {
+    console.log('Já está inicializando, ignorando...');
+    return;
+  }
+
+  isInitializing = true;
+  console.log('Inicializando cliente WhatsApp...');
+
   whatsappClient = new Client({
     authStrategy: new LocalAuth(),
     puppeteer: {
       headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox']
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
     }
   });
 
   whatsappClient.on('qr', async (qr) => {
     console.log('QR Code recebido');
+    isInitializing = false;
     try {
       const qrDataUrl = await qrcode.toDataURL(qr);
       io.emit('qr', qrDataUrl);
@@ -342,6 +418,7 @@ function initializeClient() {
   whatsappClient.on('ready', () => {
     console.log('Cliente WhatsApp está pronto!');
     isConnected = true;
+    isInitializing = false;
     io.emit('ready');
   });
 
@@ -352,17 +429,27 @@ function initializeClient() {
 
   whatsappClient.on('auth_failure', (msg) => {
     console.error('Falha na autenticação:', msg);
+    isInitializing = false;
+    isConnected = false;
+    whatsappClient = null;
     io.emit('auth_failure', msg);
   });
 
   whatsappClient.on('disconnected', (reason) => {
     console.log('Cliente desconectado:', reason);
     isConnected = false;
+    isInitializing = false;
     whatsappClient = null;
     io.emit('disconnected', reason);
   });
 
-  whatsappClient.initialize();
+  whatsappClient.initialize().catch(err => {
+    console.error('Erro ao inicializar cliente:', err.message);
+    isInitializing = false;
+    isConnected = false;
+    whatsappClient = null;
+    io.emit('auth_failure', 'Erro ao inicializar: ' + err.message);
+  });
 }
 
 // Socket.io conexão

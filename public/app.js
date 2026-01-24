@@ -1,5 +1,9 @@
 // Conectar ao Socket.io
-const socket = io();
+// Detecta automaticamente o path baseado na URL atual
+const basePath = window.location.pathname.replace(/\/$/, '');
+const socket = io({
+  path: basePath + '/socket.io'
+});
 
 // Elementos do DOM
 const connectBtn = document.getElementById('connect-btn');
@@ -56,7 +60,11 @@ socket.on('auth_failure', (msg) => {
 
 socket.on('disconnected', (reason) => {
   console.log('Desconectado:', reason);
-  showStatus('Desconectado do WhatsApp', 'info');
+  if (reason && reason.includes('Download concluído')) {
+    showStatus('✅ Download concluído! WhatsApp desconectado automaticamente. Pronto para nova conexão.', 'success');
+  } else {
+    showStatus('Desconectado do WhatsApp', 'info');
+  }
   resetUI();
 });
 
@@ -66,7 +74,7 @@ async function connectToWhatsApp() {
     connectBtn.disabled = true;
     showStatus('Iniciando conexão...', 'info');
 
-    const response = await fetch('/api/connect', {
+    const response = await fetch('api/connect', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -110,7 +118,7 @@ async function extractContacts() {
       includeGroups: includeGroups
     });
 
-    const response = await fetch(`/api/contacts?${params}`);
+    const response = await fetch(`api/contacts?${params}`);
     const data = await response.json();
 
     if (data.success) {
@@ -165,7 +173,7 @@ async function exportContacts() {
       return;
     }
 
-    const response = await fetch('/api/export', {
+    const response = await fetch('api/export', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
@@ -180,14 +188,12 @@ async function exportContacts() {
     const data = await response.json();
 
     if (data.success) {
-      exportStatus.textContent = `Planilha gerada com ${data.count} contatos! Baixando...`;
+      exportStatus.textContent = `Planilha gerada com ${data.count} contatos! Baixando... (WhatsApp será desconectado após download)`;
 
       // Download do arquivo
-      window.location.href = `/api/download/${data.filename}`;
+      window.location.href = `api/download/${data.filename}`;
 
-      setTimeout(() => {
-        exportStatus.textContent = `Download concluído! ${data.count} contatos exportados.`;
-      }, 1000);
+      // Nota: A UI será resetada automaticamente pelo evento 'disconnected' do socket
     } else {
       exportStatus.textContent = 'Erro: ' + data.message;
     }
@@ -204,7 +210,7 @@ async function disconnect() {
     disconnectBtn.disabled = true;
     showStatus('Desconectando...', 'info');
 
-    const response = await fetch('/api/disconnect', {
+    const response = await fetch('api/disconnect', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
